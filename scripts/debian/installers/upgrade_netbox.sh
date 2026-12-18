@@ -56,7 +56,7 @@ for c in curl tar sort runuser systemctl python3 gzip flock; do
 done
 
 # Only one upgrade at a time (held until the process exits)
-exec 9>/var/lock/netbox-upgrade.lock
+exec 9>/run/netbox-upgrade.lock
 flock -n 9 || die "Another NetBox upgrade is already running."
 
 # ---------------------------------------------------------------- detect install
