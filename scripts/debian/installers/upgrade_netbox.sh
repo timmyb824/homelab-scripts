@@ -26,6 +26,7 @@ ASSUME_YES=0
 SKIP_BACKUP=0
 FORCE_MAJOR=0
 SWITCHED=0
+MIGRATING=0
 DUMP=""
 
 log()  { printf '\e[1;34m==>\e[0m %s\n' "$*"; }
@@ -50,9 +51,13 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ $EUID -eq 0 ]] || die "Run as root."
-for c in curl tar sort runuser systemctl python3 gzip; do
+for c in curl tar sort runuser systemctl python3 gzip flock; do
   command -v "$c" >/dev/null || die "Missing required command: $c"
 done
+
+# Only one upgrade at a time (held until the process exits)
+exec 9>/var/lock/netbox-upgrade.lock
+flock -n 9 || die "Another NetBox upgrade is already running."
 
 # ---------------------------------------------------------------- detect install
 [[ -e $NB_LINK ]] || die "$NB_LINK not found."
@@ -84,12 +89,15 @@ CONF=$SRC/netbox/netbox/configuration.py
 [[ -f $CONF ]] || die "configuration.py not found at $CONF"
 
 # ---------------------------------------------------------------- target version
-gh_json() { curl -fsSL -H 'Accept: application/vnd.github+json' "$GH_API/$1"; }
+gh_json() { curl -fsSL --connect-timeout 15 --max-time 60 -H 'Accept: application/vnd.github+json' "$GH_API/$1"; }
 
 if [[ -z $TARGET ]]; then
   TARGET=$(gh_json releases/latest | python3 -c 'import sys,json;print(json.load(sys.stdin)["tag_name"].lstrip("v"))') \
     || die "Couldn't query GitHub for the latest release."
 fi
+
+# TARGET feeds rm -rf and tar paths below, so it must be a plain X.Y.Z
+[[ $TARGET =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Invalid target version '$TARGET' (expected X.Y.Z)."
 
 log "Installed: $OLDVER   Target: $TARGET"
 [[ $OLDVER == "$TARGET" ]] && { log "Already on $TARGET. Nothing to do."; exit 0; }
@@ -105,8 +113,9 @@ vs = [r["tag_name"].lstrip("v") for r in json.load(sys.stdin)
       if not r["prerelease"] and r["tag_name"].lstrip("v").split(".")[0] == maj]
 vs.sort(key=lambda v: [int(x) for x in v.split(".")])
 print(vs[-1] if vs else "")' "$OLD_MAJ") || LATEST_IN_MAJOR=""
-  if [[ -n $LATEST_IN_MAJOR && ${OLDVER%.*} != "${LATEST_IN_MAJOR%.*}" ]] && (( ! FORCE_MAJOR )); then
-    die "Crossing major versions requires being on the latest $OLD_MAJ.x minor first.
+  if (( ! FORCE_MAJOR )); then
+    [[ -n $LATEST_IN_MAJOR ]] || die "Couldn't determine the latest $OLD_MAJ.x release; retry or pass --force-major."
+    [[ ${OLDVER%.*} == "${LATEST_IN_MAJOR%.*}" ]] || die "Crossing major versions requires being on the latest $OLD_MAJ.x minor first.
     Run: $0 -v $LATEST_IN_MAJOR   then re-run for $TARGET."
   fi
 fi
@@ -120,7 +129,7 @@ if [[ -e $NEW_DIR ]]; then
 fi
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 log "Downloading NetBox v$TARGET..."
-curl -fsSL -o "$TMP/netbox.tar.gz" "https://github.com/netbox-community/netbox/archive/refs/tags/v$TARGET.tar.gz" \
+curl -fsSL --connect-timeout 15 --max-time 600 -o "$TMP/netbox.tar.gz" "https://github.com/netbox-community/netbox/archive/refs/tags/v$TARGET.tar.gz" \
   || die "Download failed — check the version number."
 tar -xzf "$TMP/netbox.tar.gz" -C /opt
 [[ -x $NEW_DIR/upgrade.sh ]] || die "Extracted release looks wrong: $NEW_DIR/upgrade.sh missing."
@@ -147,14 +156,19 @@ conf_val() { sed -nE "s/^[[:space:]]*['\"]$1['\"][[:space:]]*:[[:space:]]*['\"](
 DB_NAME=$(conf_val NAME); DB_NAME=${DB_NAME:-netbox}
 DB_USER=$(conf_val USER); DB_USER=${DB_USER:-netbox}
 
-PG_NUM=$(runuser -u postgres -- psql -tAc 'SHOW server_version_num' 2>/dev/null || true)
+DB_HOST=$(conf_val HOST)
+case ${DB_HOST:-localhost} in
+  localhost|127.0.0.1|::1) PG_NUM=$(runuser -u postgres -- psql -tAc 'SHOW server_version_num' 2>/dev/null || true) ;;
+  *) PG_NUM="" ;;
+esac
 if [[ -n $PG_NUM ]]; then
   PG_MAJ=$(( PG_NUM / 10000 ))
   if ver_ge "$TARGET" 4.7.0 && (( PG_MAJ < 15 )); then die "NetBox $TARGET needs PostgreSQL 15+; you have $PG_MAJ."; fi
   if ver_ge "$TARGET" 4.5.0 && (( PG_MAJ < 14 )); then die "NetBox $TARGET needs PostgreSQL 14+; you have $PG_MAJ."; fi
+elif (( ! SKIP_BACKUP )); then
+  die "Can't reach a local PostgreSQL for ${DB_HOST:-localhost} to back up. Back up the database yourself and re-run with --skip-backup."
 else
-  warn "Couldn't query local PostgreSQL (remote DB?). Skipping version check and backup."
-  SKIP_BACKUP=1
+  warn "No local PostgreSQL access (remote DB?). Skipping version check; backup skipped by request."
 fi
 
 if grep -qE "^[[:space:]]*PLUGINS[[:space:]]*=[[:space:]]*\[[[:space:]]*['\"]" "$CONF"; then
@@ -176,45 +190,54 @@ cat <<EOF
 EOF
 confirm "Proceed with upgrade?" || { rm -rf "$NEW_DIR"; die "Aborted."; }
 
-# ---------------------------------------------------------------- backup
+# ---------------------------------------------------------------- rollback on failure
+rollback() {
+  trap - ERR INT TERM
+  warn "Upgrade failed — rolling back to $OLDVER."
+  systemctl stop netbox netbox-rq 2>/dev/null || true
+  if (( SWITCHED )); then ln -sfn "$OLD_DIR" "$NB_LINK"; fi
+  if (( MIGRATING )); then
+    # Old code must not run against a possibly-migrated schema: leave services stopped.
+    warn "Migrations may have run; services are left STOPPED. Restore the DB, then start them:"
+    [[ -n $DUMP ]] && warn "  runuser -u postgres -- dropdb $DB_NAME && runuser -u postgres -- createdb -O $DB_USER $DB_NAME
+      gunzip -c $DUMP | runuser -u postgres -- psql -q $DB_NAME"
+    warn "  systemctl start netbox netbox-rq netbox-housekeeping.timer"
+    ver_ge "$TARGET" 4.7.0 && warn "  (4.7+ grant to revoke if desired: REVOKE CREATE ON DATABASE \"$DB_NAME\" FROM \"$DB_USER\")"
+  else
+    systemctl start netbox netbox-rq || true
+    systemctl start netbox-housekeeping.timer 2>/dev/null || true
+    warn "Code is back on $OLDVER; database was not touched."
+  fi
+  warn "Failed release left at $NEW_DIR for inspection."
+}
+trap rollback ERR
+trap 'rollback; exit 1' INT TERM
+
+# ---------------------------------------------------------------- stop, backup, switch
+# Stop first so the dump can't miss writes made after the snapshot.
+log "Stopping services..."
+systemctl stop netbox-housekeeping.timer netbox-housekeeping.service 2>/dev/null || true
+systemctl stop netbox netbox-rq
+
 if (( ! SKIP_BACKUP )); then
   mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
   DUMP=$BACKUP_DIR/netbox-$OLDVER-$(date +%Y%m%d-%H%M%S).sql.gz
   log "Backing up database to $DUMP..."
   runuser -u postgres -- pg_dump "$DB_NAME" | gzip > "$DUMP"
-  [[ -s $DUMP ]] || die "Database backup is empty — aborting."
+  [[ -s $DUMP ]] || { warn "Database backup is empty."; false; }
 fi
-
-# ---------------------------------------------------------------- rollback on failure
-rollback() {
-  warn "Upgrade failed — rolling back to $OLDVER."
-  systemctl stop netbox netbox-rq 2>/dev/null || true
-  if (( SWITCHED )); then ln -sfn "$OLD_DIR" "$NB_LINK"; fi
-  systemctl start netbox netbox-rq || true
-  warn "Code is back on $OLDVER. If migrations already ran, restore the DB too:"
-  [[ -n $DUMP ]] && warn "  systemctl stop netbox netbox-rq
-      runuser -u postgres -- dropdb $DB_NAME && runuser -u postgres -- createdb -O $DB_USER $DB_NAME
-      gunzip -c $DUMP | runuser -u postgres -- psql -q $DB_NAME
-      systemctl start netbox netbox-rq"
-  warn "Failed release left at $NEW_DIR for inspection."
-}
-trap rollback ERR
-
-# ---------------------------------------------------------------- switch
-log "Stopping services..."
-systemctl stop netbox netbox-rq
 
 if (( CONVERT )); then
   log "Converting $NB_LINK into symlink layout ($OLD_DIR)..."
   mv "$NB_LINK" "$OLD_DIR"
 fi
+SWITCHED=1  # set once $OLD_DIR exists, before the link is (re)made, so rollback can always restore it
 ln -sfn "$NEW_DIR" "$NB_LINK"
-SWITCHED=1
 
 log "Copying configuration and data from $OLD_DIR..."
-cp_if() { [[ -e $1 ]] && cp -pR "$1" "$2" || true; }
+cp_if() { if [[ -e $1 ]]; then cp -pR "$1" "$2"; fi; }
 cp_if "$OLD_DIR/local_requirements.txt"            "$NEW_DIR/"
-cp    "$OLD_DIR/netbox/netbox/configuration.py"    "$NEW_DIR/netbox/netbox/"
+cp -p "$OLD_DIR/netbox/netbox/configuration.py"    "$NEW_DIR/netbox/netbox/"
 cp_if "$OLD_DIR/netbox/netbox/ldap_config.py"      "$NEW_DIR/netbox/netbox/"
 cp_if "$OLD_DIR/gunicorn.py"                       "$NEW_DIR/"
 cp_if "$OLD_DIR/netbox/media"                      "$NEW_DIR/netbox/"
@@ -233,6 +256,7 @@ if id netbox >/dev/null 2>&1; then
 fi
 
 # 4.7+ needs the ltree extension; harmless if the user already owns the DB
+MIGRATING=1
 if ver_ge "$TARGET" 4.7.0 && [[ -n ${PG_NUM:-} ]]; then
   runuser -u postgres -- psql -qc "GRANT CREATE ON DATABASE \"$DB_NAME\" TO \"$DB_USER\";" || true
 fi
@@ -246,14 +270,17 @@ systemctl restart netbox netbox-rq
 sleep 5
 systemctl is-active --quiet netbox    || false
 systemctl is-active --quiet netbox-rq || false
-trap - ERR
+systemctl start netbox-housekeeping.timer 2>/dev/null || true
+trap - ERR INT TERM
 
 code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8001/login/ || true)
-[[ $code == 200 ]] && log "Gunicorn answering on :8001 (HTTP 200)." \
-  || warn "Gunicorn health check returned '$code' — check: journalctl -u netbox -n 50"
-
-# Keep the community-script's version marker in sync so its update check is accurate
-for f in /opt/netbox_version.txt ~/.netbox; do [[ -f $f ]] && echo "$TARGET" > "$f"; done
+if [[ $code == 200 ]]; then
+  log "Gunicorn answering on :8001 (HTTP 200)."
+  # Keep the community-script's version marker in sync so its update check is accurate
+  for f in /opt/netbox_version.txt ~/.netbox; do [[ -f $f ]] && echo "$TARGET" > "$f"; done
+else
+  warn "Gunicorn health check returned '$code' — version markers NOT updated. Check: journalctl -u netbox -n 50"
+fi
 
 cat <<EOF
 
